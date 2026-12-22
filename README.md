@@ -12,6 +12,22 @@ It decodes `PerfInfo` events in real time, resolves routine pointers back to loa
 - Bounded RAII lifecycle with early health-check abort and deterministic thread/handle teardown.
 - Optional `serde` feature for serializing snapshots and driver statistics.
 
+## Installation
+
+This crate is not yet published on crates.io. Add it directly from Git:
+
+```toml
+[dependencies]
+etw-dpc = { git = "https://github.com/latence-labs/etw-dpc", tag = "v0.1.0" }
+```
+
+Enable the optional `serde` feature to serialize snapshots and driver statistics:
+
+```toml
+[dependencies]
+etw-dpc = { git = "https://github.com/latence-labs/etw-dpc", tag = "v0.1.0", features = ["serde"] }
+```
+
 ## Usage
 
 ```rust
