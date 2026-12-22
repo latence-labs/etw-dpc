@@ -1,0 +1,27 @@
+[package]
+name = "etw-dpc"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/latence-labs/etw-dpc"
+description = "Real-time Windows ETW kernel tracer for DPC and ISR latency with driver symbol resolution."
+keywords = ["windows", "etw", "dpc", "isr", "latency"]
+categories = ["os::windows-apis", "development-tools::profiling"]
+
+[features]
+default = []
+serde = ["dep:serde"]
+
+[dependencies]
+thiserror = "2"
+serde = { version = "1", features = ["derive"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Etw",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Time",
+] }
