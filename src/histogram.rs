@@ -113,19 +113,21 @@ impl LatencyHistogram {
         self.max_us
     }
 
-    /// Aggregates samples into fixed human-readable display bands for CLI/TUI charts.
+    /// Aggregates samples into 1-2-5-10 aligned display bands (so 500 us and 1 ms fall on boundaries).
     pub fn summary_buckets(&self) -> Vec<HistogramBucket> {
         const BANDS: &[(&str, f64, Option<f64>)] = &[
-            ("<10 us", 0.0, Some(10.0)),
-            ("10-25 us", 10.0, Some(25.0)),
-            ("25-50 us", 25.0, Some(50.0)),
-            ("50-100 us", 50.0, Some(100.0)),
-            ("100-250 us", 100.0, Some(250.0)),
-            ("250-500 us", 250.0, Some(500.0)),
-            ("500-1000 us", 500.0, Some(1000.0)),
-            ("1-2 ms", 1000.0, Some(2000.0)),
-            ("2-5 ms", 2000.0, Some(5000.0)),
-            (">=5 ms", 5000.0, None),
+            ("< 5 us", 0.0, Some(5.0)),
+            ("5 - 10 us", 5.0, Some(10.0)),
+            ("10 - 20 us", 10.0, Some(20.0)),
+            ("20 - 50 us", 20.0, Some(50.0)),
+            ("50 - 100 us", 50.0, Some(100.0)),
+            ("100 - 200 us", 100.0, Some(200.0)),
+            ("200 - 500 us", 200.0, Some(500.0)),
+            ("500 - 1000 us", 500.0, Some(1000.0)),
+            ("1 - 2 ms", 1000.0, Some(2000.0)),
+            ("2 - 5 ms", 2000.0, Some(5000.0)),
+            ("5 - 10 ms", 5000.0, Some(10_000.0)),
+            (">= 10 ms", 10_000.0, None),
         ];
 
         let mut counts = [0u64; BANDS.len()];
@@ -235,9 +237,9 @@ mod tests {
         assert_eq!(hist.count(), 3);
         let bands = hist.summary_buckets();
         assert_eq!(bands.iter().map(|b| b.count).sum::<u64>(), 3);
-        assert_eq!(bands[0].count, 1); // <10 us
-        assert_eq!(bands[1].count, 1); // 10-25 us
-        assert_eq!(bands[9].count, 1); // >=5 ms
+        assert_eq!(bands[0].count, 1); // < 5 us (0.0)
+        assert_eq!(bands[2].count, 1); // 10 - 20 us (12.5)
+        assert_eq!(bands[11].count, 1); // >= 10 ms (8.5 s)
 
         hist.clear();
         assert_eq!(hist.count(), 0);

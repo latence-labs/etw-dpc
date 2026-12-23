@@ -445,8 +445,14 @@ mod win {
                 } else {
                     ctx.started_at.elapsed().as_secs_f64()
                 };
-                ctx.aggregator
-                    .record(driver, decoded.kind, decoded.duration_us, elapsed);
+                let cpu = Some(unsafe { record.BufferContext.Anonymous.ProcessorIndex });
+                ctx.aggregator.record_with_cpu(
+                    driver,
+                    decoded.kind,
+                    decoded.duration_us,
+                    elapsed,
+                    cpu,
+                );
                 if decoded.duration_us >= ctx.spike_threshold_us {
                     if let Some(cb) = ctx.on_spike.as_mut() {
                         cb(driver, decoded.kind, decoded.duration_us);

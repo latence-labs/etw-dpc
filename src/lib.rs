@@ -34,7 +34,7 @@ pub const DEFAULT_DURATION_SECS: u32 = 30;
 /// Rolling timeline window (in 1-second buckets) used in continuous mode (`duration = None`).
 pub const CONTINUOUS_TIMELINE_WINDOW_SECS: usize = 300;
 /// Maximum number of recent latency spikes retained in [`TraceSnapshot::recent_spikes`].
-pub const MAX_RECENT_SPIKES: usize = 64;
+pub const MAX_RECENT_SPIKES: usize = 512;
 /// Default early-abort delay when raw `PerfInfo` events fail to decode.
 pub const DECODE_FAILURE_ABORT_SECS: f64 = 2.0;
 /// Minimum raw `PerfInfo` events required before triggering a decode-mismatch abort.
@@ -81,8 +81,8 @@ impl Default for TraceConfig {
             min_buffers: 8,
             max_buffers: 64,
             flush_timer_secs: 1,
-            publish_interval: Duration::from_millis(200),
-            spike_threshold_us: HIGH_THRESHOLD_US,
+            publish_interval: Duration::from_millis(250),
+            spike_threshold_us: WATCH_THRESHOLD_US,
             decode_failure_abort: Duration::from_secs_f64(DECODE_FAILURE_ABORT_SECS),
             decode_failure_min_raw_events: DECODE_FAILURE_MIN_RAW_EVENTS,
             no_data_abort: Duration::from_secs_f64(NO_DATA_ABORT_SECS),
@@ -188,6 +188,7 @@ pub struct SpikeRecord {
     pub driver_name: String,
     pub kind: PerfEventKind,
     pub duration_us: f64,
+    pub cpu: Option<u16>,
 }
 
 /// Aggregated DPC and ISR latency statistics for a single driver.
@@ -208,7 +209,20 @@ pub struct DriverStats {
     pub p99_dpc_us: f64,
     pub p999_dpc_us: f64,
     pub max_isr_us: f64,
+    pub avg_isr_us: f64,
+    pub p50_isr_us: f64,
+    pub p95_isr_us: f64,
+    pub p99_isr_us: f64,
+    pub p999_isr_us: f64,
+    pub dpc_over_500us: u64,
+    pub dpc_over_1000us: u64,
+    pub isr_over_500us: u64,
+    pub isr_over_1000us: u64,
+    pub dpc_exec_us: f64,
+    pub isr_exec_us: f64,
     pub total_exec_us: f64,
+    pub dpc_histogram: Vec<HistogramBucket>,
+    pub isr_histogram: Vec<HistogramBucket>,
 }
 
 /// Snapshot of a running or completed DPC/ISR trace.
@@ -227,14 +241,22 @@ pub struct TraceSnapshot {
     pub p95_dpc_us: f64,
     pub p99_dpc_us: f64,
     pub p999_dpc_us: f64,
+    pub p50_isr_us: f64,
+    pub p95_isr_us: f64,
+    pub p99_isr_us: f64,
+    pub p999_isr_us: f64,
     pub over_500us_count: u64,
     pub over_1000us_count: u64,
+    pub total_spikes_recorded: u64,
     pub verdict: TraceVerdict,
     pub integrity: EtwIntegrity,
     pub top_culprit: Option<DriverStats>,
     pub drivers: Vec<DriverStats>,
     pub timeline_max_us: Vec<f64>,
+    pub timeline_dpc_max_us: Vec<f64>,
+    pub timeline_isr_max_us: Vec<f64>,
     pub dpc_histogram: Vec<HistogramBucket>,
+    pub isr_histogram: Vec<HistogramBucket>,
     pub recent_spikes: Vec<SpikeRecord>,
     pub error: Option<String>,
 }
@@ -305,8 +327,20 @@ struct DriverAccumulator {
     max_dpc_us: f64,
     dpc_exec_us: f64,
     max_isr_us: f64,
+    isr_exec_us: f64,
+    dpc_over_500us: u64,
+    dpc_over_1000us: u64,
+    isr_over_500us: u64,
+    isr_over_1000us: u64,
     total_exec_us: f64,
     dpc_histogram: LatencyHistogram,
+    isr_histogram: LatencyHistogram,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct TimelineBucket {
+    dpc_max_us: f64,
+    isr_max_us: f64,
 }
 
 /// Deterministic aggregator for decoded DPC and ISR latency samples.
@@ -320,10 +354,12 @@ pub struct DpcAggregator {
     highest_isr_us: f64,
     over_500us_count: u64,
     over_1000us_count: u64,
+    total_spikes_recorded: u64,
     global_dpc_histogram: LatencyHistogram,
+    global_isr_histogram: LatencyHistogram,
     drivers: HashMap<String, DriverAccumulator>,
     timeline_start_sec: usize,
-    timeline_max_us: VecDeque<f64>,
+    timeline: VecDeque<TimelineBucket>,
     recent_spikes: VecDeque<SpikeRecord>,
 }
 
@@ -363,10 +399,12 @@ impl DpcAggregator {
             highest_isr_us: 0.0,
             over_500us_count: 0,
             over_1000us_count: 0,
+            total_spikes_recorded: 0,
             global_dpc_histogram: LatencyHistogram::new(),
+            global_isr_histogram: LatencyHistogram::new(),
             drivers: HashMap::new(),
             timeline_start_sec: 0,
-            timeline_max_us: VecDeque::with_capacity(initial_cap),
+            timeline: VecDeque::with_capacity(initial_cap),
             recent_spikes: VecDeque::with_capacity(MAX_RECENT_SPIKES),
         }
     }
@@ -379,10 +417,12 @@ impl DpcAggregator {
         self.highest_isr_us = 0.0;
         self.over_500us_count = 0;
         self.over_1000us_count = 0;
+        self.total_spikes_recorded = 0;
         self.global_dpc_histogram.clear();
+        self.global_isr_histogram.clear();
         self.drivers.clear();
         self.timeline_start_sec = 0;
-        self.timeline_max_us.clear();
+        self.timeline.clear();
         self.recent_spikes.clear();
     }
 
@@ -405,6 +445,18 @@ impl DpcAggregator {
         duration_us: f64,
         elapsed_secs: f64,
     ) {
+        self.record_with_cpu(driver_name, kind, duration_us, elapsed_secs, None);
+    }
+
+    /// Records a single DPC or ISR sample along with the originating logical processor index.
+    pub fn record_with_cpu(
+        &mut self,
+        driver_name: Option<&str>,
+        kind: PerfEventKind,
+        duration_us: f64,
+        elapsed_secs: f64,
+        cpu: Option<u16>,
+    ) {
         if !duration_us.is_finite() || duration_us < 0.0 {
             return;
         }
@@ -425,15 +477,30 @@ impl DpcAggregator {
                 if duration_us > entry.max_dpc_us {
                     entry.max_dpc_us = duration_us;
                 }
+                if duration_us >= WATCH_THRESHOLD_US {
+                    entry.dpc_over_500us += 1;
+                }
+                if duration_us >= HIGH_THRESHOLD_US {
+                    entry.dpc_over_1000us += 1;
+                }
             }
             PerfEventKind::Isr => {
                 self.total_isr_events += 1;
                 if duration_us > self.highest_isr_us {
                     self.highest_isr_us = duration_us;
                 }
+                self.global_isr_histogram.record(duration_us);
                 entry.isr_count += 1;
+                entry.isr_exec_us += duration_us;
+                entry.isr_histogram.record(duration_us);
                 if duration_us > entry.max_isr_us {
                     entry.max_isr_us = duration_us;
+                }
+                if duration_us >= WATCH_THRESHOLD_US {
+                    entry.isr_over_500us += 1;
+                }
+                if duration_us >= HIGH_THRESHOLD_US {
+                    entry.isr_over_1000us += 1;
                 }
             }
         }
@@ -446,6 +513,7 @@ impl DpcAggregator {
         }
 
         if duration_us >= self.spike_threshold_us {
+            self.total_spikes_recorded = self.total_spikes_recorded.saturating_add(1);
             if self.recent_spikes.len() >= MAX_RECENT_SPIKES {
                 self.recent_spikes.pop_front();
             }
@@ -454,24 +522,24 @@ impl DpcAggregator {
                 driver_name: resolved_key.to_string(),
                 kind,
                 duration_us: round2(duration_us),
+                cpu,
             });
         }
 
-        self.record_timeline_bucket(elapsed_secs, duration_us);
+        self.record_timeline_bucket(elapsed_secs, kind, duration_us);
     }
 
-    fn record_timeline_bucket(&mut self, elapsed_secs: f64, duration_us: f64) {
+    fn record_timeline_bucket(&mut self, elapsed_secs: f64, kind: PerfEventKind, duration_us: f64) {
         let sec = elapsed_secs.max(0.0).floor() as usize;
-        match self.duration_secs {
+        let bucket = match self.duration_secs {
             Some(bounded) => {
                 let max_buckets = (bounded as usize).max(1);
                 let bucket_idx = sec.min(max_buckets - 1);
-                if self.timeline_max_us.len() <= bucket_idx {
-                    self.timeline_max_us.resize(bucket_idx + 1, 0.0);
+                if self.timeline.len() <= bucket_idx {
+                    self.timeline
+                        .resize(bucket_idx + 1, TimelineBucket::default());
                 }
-                if duration_us > self.timeline_max_us[bucket_idx] {
-                    self.timeline_max_us[bucket_idx] = duration_us;
-                }
+                &mut self.timeline[bucket_idx]
             }
             None => {
                 if sec < self.timeline_start_sec {
@@ -480,21 +548,31 @@ impl DpcAggregator {
                 let mut rel = sec - self.timeline_start_sec;
                 if rel >= CONTINUOUS_TIMELINE_WINDOW_SECS {
                     let advance = rel + 1 - CONTINUOUS_TIMELINE_WINDOW_SECS;
-                    if advance >= self.timeline_max_us.len() {
-                        self.timeline_max_us.clear();
+                    if advance >= self.timeline.len() {
+                        self.timeline.clear();
                     } else {
                         for _ in 0..advance {
-                            self.timeline_max_us.pop_front();
+                            self.timeline.pop_front();
                         }
                     }
                     self.timeline_start_sec = self.timeline_start_sec.saturating_add(advance);
                     rel = sec - self.timeline_start_sec;
                 }
-                if self.timeline_max_us.len() <= rel {
-                    self.timeline_max_us.resize(rel + 1, 0.0);
+                if self.timeline.len() <= rel {
+                    self.timeline.resize(rel + 1, TimelineBucket::default());
                 }
-                if duration_us > self.timeline_max_us[rel] {
-                    self.timeline_max_us[rel] = duration_us;
+                &mut self.timeline[rel]
+            }
+        };
+        match kind {
+            PerfEventKind::Dpc => {
+                if duration_us > bucket.dpc_max_us {
+                    bucket.dpc_max_us = duration_us;
+                }
+            }
+            PerfEventKind::Isr => {
+                if duration_us > bucket.isr_max_us {
+                    bucket.isr_max_us = duration_us;
                 }
             }
         }
@@ -592,7 +670,13 @@ impl DpcAggregator {
         });
 
         let top_culprit = drivers.first().cloned();
-        let timeline_max_us = self.timeline_max_us.iter().map(|&v| round2(v)).collect();
+        let timeline_max_us = self
+            .timeline
+            .iter()
+            .map(|b| round2(b.dpc_max_us.max(b.isr_max_us)))
+            .collect();
+        let timeline_dpc_max_us = self.timeline.iter().map(|b| round2(b.dpc_max_us)).collect();
+        let timeline_isr_max_us = self.timeline.iter().map(|b| round2(b.isr_max_us)).collect();
         let clamped_elapsed = match self.duration_secs {
             Some(dur) => elapsed_secs.clamp(0.0, dur as f64),
             None => elapsed_secs.max(0.0),
@@ -610,14 +694,22 @@ impl DpcAggregator {
             p95_dpc_us: round2(self.global_dpc_histogram.percentile(0.95)),
             p99_dpc_us: round2(self.global_dpc_histogram.percentile(0.99)),
             p999_dpc_us: round2(self.global_dpc_histogram.percentile(0.999)),
+            p50_isr_us: round2(self.global_isr_histogram.percentile(0.50)),
+            p95_isr_us: round2(self.global_isr_histogram.percentile(0.95)),
+            p99_isr_us: round2(self.global_isr_histogram.percentile(0.99)),
+            p999_isr_us: round2(self.global_isr_histogram.percentile(0.999)),
             over_500us_count: self.over_500us_count,
             over_1000us_count: self.over_1000us_count,
+            total_spikes_recorded: self.total_spikes_recorded,
             verdict: self.verdict(),
             integrity: EtwIntegrity::default(),
             top_culprit,
             drivers,
             timeline_max_us,
+            timeline_dpc_max_us,
+            timeline_isr_max_us,
             dpc_histogram: self.global_dpc_histogram.summary_buckets(),
+            isr_histogram: self.global_isr_histogram.summary_buckets(),
             recent_spikes: self.recent_spikes.iter().cloned().collect(),
             error,
         }
@@ -630,62 +722,74 @@ fn build_driver_stat(driver_name: &str, acc: &DriverAccumulator) -> DriverStats 
     } else {
         round2(acc.dpc_exec_us / acc.dpc_count as f64)
     };
+    let avg_isr_us = if acc.isr_count == 0 {
+        0.0
+    } else {
+        round2(acc.isr_exec_us / acc.isr_count as f64)
+    };
     let p50_dpc_us = round2(acc.dpc_histogram.percentile(0.50));
     let p95_dpc_us = round2(acc.dpc_histogram.percentile(0.95));
     let p99_dpc_us = round2(acc.dpc_histogram.percentile(0.99));
     let p999_dpc_us = round2(acc.dpc_histogram.percentile(0.999));
+    let p50_isr_us = round2(acc.isr_histogram.percentile(0.50));
+    let p95_isr_us = round2(acc.isr_histogram.percentile(0.95));
+    let p99_isr_us = round2(acc.isr_histogram.percentile(0.99));
+    let p999_isr_us = round2(acc.isr_histogram.percentile(0.999));
+    let dpc_histogram = acc.dpc_histogram.summary_buckets();
+    let isr_histogram = acc.isr_histogram.summary_buckets();
 
-    if let Some(entry) = catalog::lookup_driver(driver_name) {
-        DriverStats {
-            driver_name: entry.driver_name.to_string(),
-            category: entry.category.as_str().to_string(),
-            label: entry.label.to_string(),
-            note: entry.note.to_string(),
-            dpc_count: acc.dpc_count,
-            isr_count: acc.isr_count,
-            max_dpc_us: round2(acc.max_dpc_us),
-            avg_dpc_us,
-            p50_dpc_us,
-            p95_dpc_us,
-            p99_dpc_us,
-            p999_dpc_us,
-            max_isr_us: round2(acc.max_isr_us),
-            total_exec_us: round2(acc.total_exec_us),
-        }
-    } else if driver_name == "unknown" {
-        DriverStats {
-            driver_name: "unknown".to_string(),
-            category: DriverCategory::System.as_str().to_string(),
-            label: "Unresolved kernel routine".to_string(),
-            note: "Kernel address did not map to a loaded module during the trace.".to_string(),
-            dpc_count: acc.dpc_count,
-            isr_count: acc.isr_count,
-            max_dpc_us: round2(acc.max_dpc_us),
-            avg_dpc_us,
-            p50_dpc_us,
-            p95_dpc_us,
-            p99_dpc_us,
-            p999_dpc_us,
-            max_isr_us: round2(acc.max_isr_us),
-            total_exec_us: round2(acc.total_exec_us),
-        }
-    } else {
-        DriverStats {
-            driver_name: driver_name.to_string(),
-            category: DriverCategory::System.as_str().to_string(),
-            label: format!("Kernel driver ({driver_name})"),
-            note: "Unlisted system or third-party kernel driver.".to_string(),
-            dpc_count: acc.dpc_count,
-            isr_count: acc.isr_count,
-            max_dpc_us: round2(acc.max_dpc_us),
-            avg_dpc_us,
-            p50_dpc_us,
-            p95_dpc_us,
-            p99_dpc_us,
-            p999_dpc_us,
-            max_isr_us: round2(acc.max_isr_us),
-            total_exec_us: round2(acc.total_exec_us),
-        }
+    let (resolved_name, category, label, note) =
+        if let Some(entry) = catalog::lookup_driver(driver_name) {
+            (
+                entry.driver_name.to_string(),
+                entry.category.as_str().to_string(),
+                entry.label.to_string(),
+                entry.note.to_string(),
+            )
+        } else if driver_name == "unknown" {
+            (
+                "unknown".to_string(),
+                DriverCategory::System.as_str().to_string(),
+                "Unresolved kernel routine".to_string(),
+                "Kernel address did not map to a loaded module during the trace.".to_string(),
+            )
+        } else {
+            (
+                driver_name.to_string(),
+                DriverCategory::System.as_str().to_string(),
+                format!("Kernel driver ({driver_name})"),
+                "Unlisted system or third-party kernel driver.".to_string(),
+            )
+        };
+
+    DriverStats {
+        driver_name: resolved_name,
+        category,
+        label,
+        note,
+        dpc_count: acc.dpc_count,
+        isr_count: acc.isr_count,
+        max_dpc_us: round2(acc.max_dpc_us),
+        avg_dpc_us,
+        p50_dpc_us,
+        p95_dpc_us,
+        p99_dpc_us,
+        p999_dpc_us,
+        max_isr_us: round2(acc.max_isr_us),
+        avg_isr_us,
+        p50_isr_us,
+        p95_isr_us,
+        p99_isr_us,
+        p999_isr_us,
+        dpc_over_500us: acc.dpc_over_500us,
+        dpc_over_1000us: acc.dpc_over_1000us,
+        isr_over_500us: acc.isr_over_500us,
+        isr_over_1000us: acc.isr_over_1000us,
+        dpc_exec_us: round2(acc.dpc_exec_us),
+        isr_exec_us: round2(acc.isr_exec_us),
+        total_exec_us: round2(acc.total_exec_us),
+        dpc_histogram,
+        isr_histogram,
     }
 }
 
