@@ -45,6 +45,38 @@ pub struct DecodedPerfEvent {
     pub duration_us: f64,
 }
 
+/// ETW capture integrity counters reported by Windows (`ControlTraceW(QUERY)` / `EVENT_TRACE_PROPERTIES`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(rename_all = "camelCase"))]
+pub struct EtwIntegrity {
+    pub events_lost: u64,
+    pub buffers_lost: u64,
+    pub buffers_written: u64,
+    pub number_of_buffers: u32,
+    pub free_buffers: u32,
+}
+
+impl EtwIntegrity {
+    /// Returns `true` when zero events and zero buffers were dropped by ETW.
+    pub const fn is_lossless(&self) -> bool {
+        self.events_lost == 0 && self.buffers_lost == 0
+    }
+
+    /// Computes monotonic delta counters relative to a `baseline` captured at reset time.
+    pub const fn since(&self, baseline: Self) -> Self {
+        Self {
+            events_lost: self.events_lost.saturating_sub(baseline.events_lost),
+            buffers_lost: self.buffers_lost.saturating_sub(baseline.buffers_lost),
+            buffers_written: self
+                .buffers_written
+                .saturating_sub(baseline.buffers_written),
+            number_of_buffers: self.number_of_buffers,
+            free_buffers: self.free_buffers,
+        }
+    }
+}
+
 /// Decodes a 64-bit Windows `PerfInfo` DPC (`66`, `68`, `69`) or ISR (`50`, `67`) record.
 ///
 /// Expected payload layout (`ClientContext = 1`, QPC clock):
@@ -86,6 +118,20 @@ pub fn decode_perfinfo_event(
     })
 }
 
+/// Queries live ETW capture integrity counters (`EventsLost`, `RealTimeBuffersLost`,
+/// `LogBuffersLost`, `BuffersWritten`) for an active session matching `session_name`.
+pub fn query_session_integrity(session_name: &str) -> Option<EtwIntegrity> {
+    #[cfg(target_os = "windows")]
+    {
+        win::query_session_integrity(session_name)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = session_name;
+        None
+    }
+}
+
 /// Stops an active kernel ETW session matching `session_name`.
 /// Returns `true` if the session existed and was stopped.
 pub fn stop_session_by_name(session_name: &str) -> bool {
@@ -119,10 +165,11 @@ mod win {
     };
     use windows::Win32::System::Diagnostics::Etw::{
         CloseTrace, ControlTraceW, OpenTraceW, ProcessTrace, StartTraceW, CONTROLTRACE_HANDLE,
-        EVENT_RECORD, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG_DPC, EVENT_TRACE_FLAG_INTERRUPT,
-        EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES, EVENT_TRACE_REAL_TIME_MODE,
-        EVENT_TRACE_SYSTEM_LOGGER_MODE, PROCESSTRACE_HANDLE, PROCESS_TRACE_MODE_EVENT_RECORD,
-        PROCESS_TRACE_MODE_RAW_TIMESTAMP, PROCESS_TRACE_MODE_REAL_TIME, WNODE_FLAG_TRACED_GUID,
+        EVENT_RECORD, EVENT_TRACE_CONTROL_QUERY, EVENT_TRACE_CONTROL_STOP, EVENT_TRACE_FLAG_DPC,
+        EVENT_TRACE_FLAG_INTERRUPT, EVENT_TRACE_LOGFILEW, EVENT_TRACE_PROPERTIES,
+        EVENT_TRACE_REAL_TIME_MODE, EVENT_TRACE_SYSTEM_LOGGER_MODE, PROCESSTRACE_HANDLE,
+        PROCESS_TRACE_MODE_EVENT_RECORD, PROCESS_TRACE_MODE_RAW_TIMESTAMP,
+        PROCESS_TRACE_MODE_REAL_TIME, WNODE_FLAG_TRACED_GUID,
     };
     use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
@@ -143,8 +190,8 @@ mod win {
             let tail_bytes = if start_cfg.is_some() {
                 name_bytes
             } else {
-                // Leave room for ControlTraceW to write back the logger name.
-                name_bytes.max(128 * std::mem::size_of::<u16>())
+                // Leave room for ControlTraceW to write back the logger name and log file name.
+                name_bytes.max(128 * std::mem::size_of::<u16>()) + 128 * std::mem::size_of::<u16>()
             };
             let word_count = (header_size + tail_bytes).div_ceil(std::mem::size_of::<u64>());
             let mut words = vec![0u64; word_count];
@@ -184,6 +231,19 @@ mod win {
         fn as_mut_ptr(&mut self) -> *mut EVENT_TRACE_PROPERTIES {
             self.words.as_mut_ptr().cast()
         }
+
+        fn read_integrity(&self) -> EtwIntegrity {
+            // SAFETY: `words` is 8-byte aligned and holds an initialized `EVENT_TRACE_PROPERTIES`.
+            let props = unsafe { &*(self.words.as_ptr().cast::<EVENT_TRACE_PROPERTIES>()) };
+            EtwIntegrity {
+                events_lost: u64::from(props.EventsLost),
+                buffers_lost: u64::from(props.RealTimeBuffersLost)
+                    .saturating_add(u64::from(props.LogBuffersLost)),
+                buffers_written: u64::from(props.BuffersWritten),
+                number_of_buffers: props.NumberOfBuffers,
+                free_buffers: props.FreeBuffers,
+            }
+        }
     }
 
     pub(crate) fn query_qpc_frequency() -> Result<u64, DpcError> {
@@ -197,7 +257,30 @@ mod win {
             .ok_or_else(|| DpcError::QpcUnavailable("QPC frequency must be positive".to_string()))
     }
 
+    pub(super) fn query_session_integrity(session_name: &str) -> Option<EtwIntegrity> {
+        let name_w = encode_wide_nul(session_name);
+        let mut props = EventTracePropertiesBuf::new(&name_w, DEFAULT_SESSION_GUID_U128, None);
+        // SAFETY: `name_w` is NUL-terminated UTF-16 and `props` holds a valid sized buffer.
+        let status = unsafe {
+            ControlTraceW(
+                CONTROLTRACE_HANDLE { Value: 0 },
+                PCWSTR(name_w.as_ptr()),
+                props.as_mut_ptr(),
+                EVENT_TRACE_CONTROL_QUERY,
+            )
+        };
+        if status == ERROR_SUCCESS {
+            Some(props.read_integrity())
+        } else {
+            None
+        }
+    }
+
     pub(super) fn stop_session_by_name(session_name: &str) -> bool {
+        stop_session_with_integrity(session_name).0
+    }
+
+    pub(crate) fn stop_session_with_integrity(session_name: &str) -> (bool, Option<EtwIntegrity>) {
         let name_w = encode_wide_nul(session_name);
         let mut props = EventTracePropertiesBuf::new(&name_w, DEFAULT_SESSION_GUID_U128, None);
         // SAFETY: `name_w` is NUL-terminated UTF-16 and `props` holds a valid sized buffer.
@@ -209,7 +292,11 @@ mod win {
                 EVENT_TRACE_CONTROL_STOP,
             )
         };
-        status == ERROR_SUCCESS
+        if status == ERROR_SUCCESS {
+            (true, Some(props.read_integrity()))
+        } else {
+            (false, None)
+        }
     }
 
     pub(crate) struct KernelSessionGuard {
@@ -273,9 +360,13 @@ mod win {
     struct EtwCallbackContext {
         logger_name_w: Vec<u16>,
         stop_requested: Arc<AtomicBool>,
+        reset_generation: Arc<AtomicU64>,
+        seen_reset_gen: u64,
         raw_perfinfo_events: Arc<AtomicU64>,
         decoded_events: Arc<AtomicU64>,
-        deadline: Instant,
+        integrity: Arc<Mutex<EtwIntegrity>>,
+        duration: Option<Duration>,
+        deadline: Option<Instant>,
         started_at: Instant,
         start_qpc: u64,
         inv_qpc_freq: f64,
@@ -299,6 +390,20 @@ mod win {
         }
     }
 
+    #[inline]
+    fn maybe_apply_reset(ctx: &mut EtwCallbackContext) {
+        let current_gen = ctx.reset_generation.load(Ordering::Acquire);
+        if current_gen != ctx.seen_reset_gen {
+            ctx.seen_reset_gen = current_gen;
+            ctx.aggregator.reset();
+            let now = Instant::now();
+            ctx.started_at = now;
+            ctx.deadline = ctx.duration.map(|d| now + d);
+            ctx.start_qpc = current_qpc();
+            ctx.last_publish = now;
+        }
+    }
+
     unsafe extern "system" fn etw_event_record_callback(event_record: *mut EVENT_RECORD) {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if event_record.is_null() {
@@ -319,6 +424,7 @@ mod win {
             // SAFETY: `UserContext` points to `EtwCallbackContext`, accessed solely on the
             // single `ProcessTrace` thread until `CloseTrace` returns.
             let ctx = unsafe { &mut *(record.UserContext.cast::<EtwCallbackContext>()) };
+            maybe_apply_reset(ctx);
             ctx.raw_perfinfo_events.fetch_add(1, Ordering::Relaxed);
             let user_len = record.UserDataLength as usize;
             if user_len < 16 || record.UserData.is_null() {
@@ -363,11 +469,15 @@ mod win {
             // SAFETY: `Context` points to `EtwCallbackContext`, accessed solely on the
             // single `ProcessTrace` thread until `CloseTrace` returns.
             let ctx = unsafe { &mut *(log.Context.cast::<EtwCallbackContext>()) };
-            let stop_now =
-                ctx.stop_requested.load(Ordering::Acquire) || Instant::now() >= ctx.deadline;
+            maybe_apply_reset(ctx);
+            let deadline_reached = ctx.deadline.is_some_and(|d| Instant::now() >= d);
+            let stop_now = ctx.stop_requested.load(Ordering::Acquire) || deadline_reached;
             if stop_now || ctx.last_publish.elapsed() >= ctx.publish_interval {
                 let elapsed = ctx.started_at.elapsed().as_secs_f64();
-                let snap = ctx.aggregator.snapshot(!stop_now, elapsed, None);
+                let mut snap = ctx.aggregator.snapshot(!stop_now, elapsed, None);
+                if let Ok(integrity) = ctx.integrity.lock() {
+                    snap.integrity = *integrity;
+                }
                 (ctx.on_publish)(snap);
                 ctx.last_publish = Instant::now();
             }
@@ -386,7 +496,7 @@ mod win {
 
     pub(crate) struct ActiveTraceConsumer {
         session_name: String,
-        duration_secs: u32,
+        duration_secs: Option<u32>,
         stop_requested: Arc<AtomicBool>,
         process_done: Arc<AtomicBool>,
         raw_perfinfo_events: Arc<AtomicU64>,
@@ -410,9 +520,9 @@ mod win {
             self.decoded_events.load(Ordering::Relaxed)
         }
 
-        pub(crate) fn finish(mut self) -> (DpcAggregator, Option<DpcError>) {
+        pub(crate) fn finish(mut self) -> (DpcAggregator, Option<EtwIntegrity>, Option<DpcError>) {
             self.stop_requested.store(true, Ordering::SeqCst);
-            let _ = stop_session_by_name(&self.session_name);
+            let (_, stop_integrity) = stop_session_with_integrity(&self.session_name);
             if let Some(handle) = self.process_thread.take() {
                 let _ = handle.join();
             }
@@ -439,7 +549,7 @@ mod win {
                 .lock()
                 .ok()
                 .and_then(|mut slot| slot.take());
-            (aggregator, err)
+            (aggregator, stop_integrity, err)
         }
     }
 
@@ -474,12 +584,14 @@ mod win {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_and_spawn_consumer(
         config: &TraceConfig,
-        duration_secs: u32,
+        duration_secs: Option<u32>,
         started_at: Instant,
-        deadline: Instant,
+        deadline: Option<Instant>,
         qpc_freq: u64,
         modules: KernelModuleTable,
         stop_requested: Arc<AtomicBool>,
+        reset_generation: Arc<AtomicU64>,
+        integrity: Arc<Mutex<EtwIntegrity>>,
         on_publish: impl FnMut(TraceSnapshot) + Send + 'static,
         on_spike: Option<SpikeCallback>,
     ) -> Result<ActiveTraceConsumer, DpcError> {
@@ -494,8 +606,12 @@ mod win {
         let ctx = Box::new(EtwCallbackContext {
             logger_name_w: encode_wide_nul(&config.session_name),
             stop_requested: Arc::clone(&stop_requested),
+            reset_generation,
+            seen_reset_gen: 0,
             raw_perfinfo_events: Arc::clone(&raw_perfinfo_events),
             decoded_events: Arc::clone(&decoded_events),
+            integrity,
+            duration: config.duration,
             deadline,
             started_at,
             start_qpc,
@@ -505,7 +621,10 @@ mod win {
             spike_threshold_us: config.spike_threshold_us,
             qpc_freq,
             modules,
-            aggregator: DpcAggregator::new(duration_secs),
+            aggregator: DpcAggregator::with_spike_threshold(
+                duration_secs,
+                config.spike_threshold_us,
+            ),
             on_publish: Box::new(on_publish),
             on_spike,
         });
