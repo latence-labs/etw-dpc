@@ -113,6 +113,7 @@ impl KernelModuleTable {
     }
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn extract_driver_name(path: &str, offset_to_file_name: Option<usize>) -> String {
     let trimmed = path.trim();
     if let Some(offset) = offset_to_file_name {
@@ -154,6 +155,7 @@ const _: () = {
 };
 
 /// Parses a raw `RTL_PROCESS_MODULES` buffer into a [`KernelModuleTable`].
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub(crate) fn parse_rtl_process_modules(buf: &[u8]) -> Option<KernelModuleTable> {
     let entry_align = std::mem::align_of::<RtlProcessModuleInformation>();
     let entry_size = std::mem::size_of::<RtlProcessModuleInformation>();
